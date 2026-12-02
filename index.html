@@ -41,10 +41,10 @@
     const PRESET_SUPABASE_ANON_KEY = "";
     const SYNC_ROOM_ID = "the_twins_main";
 
-    const STORAGE_KEY = "the_twins_pos_v40_cloud";
+    const STORAGE_KEY = "the_twins_pos_v42_cloud";
     const CLOUD_CFG_KEY = "the_twins_supabase_cfg_v1";
 
-    const BURGER_TYPES = ["Arrachera", "Sirloin"];
+    const BURGER_TYPES = ["Arrachera", "Sirloin", "Pollo"];
     const BURGER_OPTS = ["Con todo", "Sin lechuga", "Sin jitomate", "Sin cebolla", "Sin queso"];
     const WINGS_FLAVORS = ["BBQ", "Lemon Pepper", "Cajun", "Mango Habanero"];
     const MARQUESITA_OPTS = ["Queso", "Nutella", "Queso con nutella"];
@@ -126,10 +126,11 @@ create policy "Acceso publico POS"
           price: 90,
           stock: 25,
           infinite: false,
-          desc: "Arrachera o Sirloin • Con todo o sin ingredientes",
+          desc: "Arrachera, Sirloin o Pollo • Con todo o sin ingredientes",
           meats: [
             { name: "Arrachera", stock: 15 },
-            { name: "Sirloin", stock: 10 }
+            { name: "Sirloin", stock: 10 },
+            { name: "Pollo", stock: 12 }
           ]
         },
         { id: "P6", name: "Orden de Alitas", kind: "wings", category: "Platillos", costPrice: 46, price: 90, stock: 25, infinite: false, desc: "Sabores: BBQ, Lemon Pepper, Cajun, Mango Habanero" },
@@ -193,8 +194,13 @@ create policy "Acceso publico POS"
           const sir = Math.max(0, total - arr);
           p.meats = [
             { name: "Arrachera", stock: arr },
-            { name: "Sirloin", stock: sir }
+            { name: "Sirloin", stock: sir },
+            { name: "Pollo", stock: 10 }
           ];
+        } else if (p && p.kind === "burger" && Array.isArray(p.meats)) {
+          if (!p.meats.some(m => m.name === "Pollo")) {
+            p.meats.push({ name: "Pollo", stock: 10 });
+          }
         }
       });
     }
@@ -2370,7 +2376,7 @@ create policy "Acceso publico POS"
       if (burgerProd) ensureBurgerMeatsStructure([burgerProd]);
       const burgerHtml = (burgerProd && Array.isArray(burgerProd.meats))
         ? `<div class="pt-3 border-t space-y-2 text-xs">
-            <div class="font-black text-[#081736]">🍔 Hamburguesas — Existencias por Tipo de Carne (Sirloin / Arrachera)</div>
+            <div class="font-black text-[#081736]">🍔 Hamburguesas — Existencias por Tipo (Arrachera / Sirloin / Pollo)</div>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-w-xl">
               ${burgerProd.meats.map(mt => `
                 <div data-mt="${esc(mt.name)}" class="p-2.5 rounded-xl border bg-amber-50/60 border-amber-200 flex items-center justify-between gap-2">
@@ -2608,7 +2614,7 @@ create policy "Acceso publico POS"
                 <div class="space-y-3 text-xs">
                   <div>
                     <div class="font-bold text-slate-700 mb-1.5">1. Tipo de carne:</div>
-                    <div class="grid grid-cols-2 gap-2">
+                    <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
                       ${BURGER_TYPES.map(bt => {
                         const mObj = (modalProd.meats || []).find(m => m.name === bt);
                         const resM = getCartReservedQty(modalProd.id, null, bt);
