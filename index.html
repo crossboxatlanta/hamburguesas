@@ -41,7 +41,15 @@
     const PRESET_SUPABASE_ANON_KEY = "";
     const SYNC_ROOM_ID = "the_twins_main";
 
-    const STORAGE_KEY = "the_twins_pos_v42_cloud";
+    const STORAGE_KEY = "the_twins_pos_v45_cloud";
+    const LEGACY_STORAGE_KEYS = [
+      "the_twins_pos_v44_cloud",
+      "the_twins_pos_v43_cloud",
+      "the_twins_pos_v42_cloud",
+      "the_twins_pos_v41_cloud",
+      "the_twins_pos_v40_cloud",
+      "the_twins_pos_v39_cloud"
+    ];
     const CLOUD_CFG_KEY = "the_twins_supabase_cfg_v1";
 
     const BURGER_TYPES = ["Arrachera", "Sirloin", "Pollo"];
@@ -79,6 +87,10 @@ create policy "Acceso publico POS"
       dayStartedLabel: "", 
       daySessions: [],
       dayCuts: [],
+      monthlyCuts: [],
+      activeMonthKey: getCurrentMonthKey(),
+      activeWeekKey: getWedSunWeekKey(),
+      weekCycleStartTs: 0,
       selectedHistorySessionId: null,
       openingFund: 500,
       cashMovements: [],
@@ -247,6 +259,10 @@ create policy "Acceso publico POS"
         supplyRequests: state.supplyRequests,
         daySessions: state.daySessions,
         dayCuts: state.dayCuts,
+        monthlyCuts: state.monthlyCuts,
+        activeMonthKey: state.activeMonthKey,
+        activeWeekKey: state.activeWeekKey,
+        weekCycleStartTs: state.weekCycleStartTs,
         dayActive: state.dayActive,
         dayStartedAt: state.dayStartedAt,
         dayStartedLabel: state.dayStartedLabel,
@@ -263,6 +279,10 @@ create policy "Acceso publico POS"
       if (Array.isArray(remote.supplyRequests)) state.supplyRequests = remote.supplyRequests;
       if (Array.isArray(remote.daySessions)) state.daySessions = remote.daySessions;
       if (Array.isArray(remote.dayCuts)) state.dayCuts = remote.dayCuts;
+      if (Array.isArray(remote.monthlyCuts)) state.monthlyCuts = remote.monthlyCuts;
+      if (remote.activeMonthKey) state.activeMonthKey = remote.activeMonthKey;
+      if (remote.activeWeekKey) state.activeWeekKey = remote.activeWeekKey;
+      if (typeof remote.weekCycleStartTs === "number") state.weekCycleStartTs = remote.weekCycleStartTs;
       if (typeof remote.dayActive === "boolean") state.dayActive = remote.dayActive;
       if (remote.dayStartedAt) state.dayStartedAt = remote.dayStartedAt;
       if (remote.dayStartedLabel) state.dayStartedLabel = remote.dayStartedLabel;
@@ -282,6 +302,7 @@ create policy "Acceso publico POS"
         const prevKitchen = state.lastKitchenTicket ? state.orders.find(o => o.id === state.lastKitchenTicket.id) : null;
         state.lastKitchenTicket = prevKitchen || state.orders[0];
       }
+      runAutoCycleRollover(false);
       saveLocalOnly();
     }
 
@@ -359,7 +380,24 @@ create policy "Acceso publico POS"
 
     function loadState() {
       try {
-        const raw = localStorage.getItem(STORAGE_KEY);
+        let raw = localStorage.getItem(STORAGE_KEY);
+        if (!raw) {
+          let bestCandidate = null;
+          let bestScore = -1;
+          for (const k of LEGACY_STORAGE_KEYS) {
+            const item = localStorage.getItem(k);
+            if (!item) continue;
+            try {
+              const obj = JSON.parse(item);
+              const score = Number(obj.lastUpdatedTs || 0) + ((obj.orders || []).length * 100000) + ((obj.daySessions || []).length * 100000);
+              if (score > bestScore) {
+                bestScore = score;
+                bestCandidate = item;
+              }
+            } catch (_) {}
+          }
+          raw = bestCandidate;
+        }
         if (raw) {
           const parsed = JSON.parse(raw);
           return Object.assign({}, DEFAULT_STATE, parsed, {
@@ -375,6 +413,10 @@ create policy "Acceso publico POS"
             cashMovements: parsed.cashMovements || [],
             daySessions: parsed.daySessions || [],
             dayCuts: parsed.dayCuts || [],
+            monthlyCuts: parsed.monthlyCuts || [],
+            activeMonthKey: parsed.activeMonthKey || getCurrentMonthKey(),
+            activeWeekKey: parsed.activeWeekKey || getWedSunWeekKey(),
+            weekCycleStartTs: typeof parsed.weekCycleStartTs === "number" ? parsed.weekCycleStartTs : 0,
             dayActive: typeof parsed.dayActive === "boolean" ? parsed.dayActive : false,
             dayStartedAt: parsed.dayStartedAt || new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
             dayStartedLabel: parsed.dayStartedLabel || new Date().toLocaleDateString("es-MX"),
@@ -462,15 +504,93 @@ create policy "Acceso publico POS"
 
 
     const WEEKDAY_NAMES = ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"];
-    const FULL_WEEK_DAYS = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"];
+    const FULL_WEEK_DAYS = ["Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"];
+    const MONTH_NAMES_ES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
+
+    function getCurrentMonthKey(dObj) {
+      const d = dObj || new Date();
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, "0");
+      return `${y}-${m}`;
+    }
+
+    function getWedSunWeekKey(dObj) {
+      const d = dObj ? new Date(dObj.getTime()) : new Date();
+      const dow = d.getDay(); // 0=Dom..3=Mié..6=Sáb
+      const diffFromWed = (dow - 3 + 7) % 7;
+      d.setHours(0, 0, 0, 0);
+      d.setDate(d.getDate() - diffFromWed);
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, "0");
+      const day = String(d.getDate()).padStart(2, "0");
+      return `W-${y}-${m}-${day}`;
+    }
+
+    function parseFlexibleDateObj(str) {
+      if (!str || typeof str !== "string") return null;
+      const parts = str.trim().split("/");
+      if (parts.length !== 3) return null;
+      const a = parseInt(parts[0], 10);
+      const b = parseInt(parts[1], 10);
+      const yyyy = String(parts[2]).length === 2 ? 2000 + parseInt(parts[2], 10) : parseInt(parts[2], 10);
+      if (!a || !b || !yyyy) return null;
+      const now = new Date();
+      // Si viene en formato estadounidense MM/DD/YYYY (ej. 12/9/2026 cuando hoy es dic 2026)
+      if (a === (now.getMonth() + 1) && b === now.getDate() && yyyy === now.getFullYear()) {
+        return new Date(yyyy, a - 1, b, 12, 0, 0);
+      }
+      // Si el primer número > 12 es claramente día (DD/MM/YYYY)
+      if (a > 12 && b <= 12) {
+        return new Date(yyyy, b - 1, a, 12, 0, 0);
+      }
+      // Si el segundo número > 12 es claramente día (MM/DD/YYYY)
+      if (b > 12 && a <= 12) {
+        return new Date(yyyy, a - 1, b, 12, 0, 0);
+      }
+      // Por defecto formato es-MX (DD/MM/YYYY)
+      return new Date(yyyy, b - 1, a, 12, 0, 0);
+    }
+
+    function getRecordWeekKey(rec) {
+      if (rec && rec.weekKey) return rec.weekKey;
+      if (rec && typeof rec.createdAtTs === "number" && rec.createdAtTs > 0) {
+        return getWedSunWeekKey(new Date(rec.createdAtTs));
+      }
+      const str = (rec && (rec.date || rec.sessionDate || rec.dateLabel)) || "";
+      const parsedD = parseFlexibleDateObj(str);
+      if (parsedD) return getWedSunWeekKey(parsedD);
+      return getWedSunWeekKey(new Date());
+    }
+
+    function formatMonthKeyLabel(monthKey) {
+      if (!monthKey || !/^\d{4}-\d{2}$/.test(monthKey)) return monthKey || "";
+      const [y, m] = monthKey.split("-");
+      const idx = Math.max(0, Math.min(11, parseInt(m, 10) - 1));
+      return `${MONTH_NAMES_ES[idx]} ${y}`;
+    }
+
+    function parseSpanishDateToMonthKey(dateStr) {
+      if (!dateStr || typeof dateStr !== "string") return getCurrentMonthKey();
+      const parsedD = parseFlexibleDateObj(dateStr);
+      if (parsedD) return getCurrentMonthKey(parsedD);
+      return getCurrentMonthKey();
+    }
+
+    function getRecordMonthKey(rec) {
+      if (rec && rec.monthKey) return rec.monthKey;
+      if (rec && rec.date) return parseSpanishDateToMonthKey(rec.date);
+      if (rec && rec.sessionDate) return parseSpanishDateToMonthKey(rec.sessionDate);
+      if (rec && rec.dateLabel) return parseSpanishDateToMonthKey(rec.dateLabel);
+      return getCurrentMonthKey();
+    }
 
     function getOrderDayName(order) {
       if (order && order.dayName) return order.dayName;
       return WEEKDAY_NAMES[new Date().getDay()];
     }
 
-    function isInThuSunCycle(dayName) {
-      return FULL_WEEK_DAYS.includes(dayName) || WEEKDAY_NAMES.includes(dayName);
+    function isInWedSunCycle(dayName) {
+      return FULL_WEEK_DAYS.includes(dayName);
     }
 
 
@@ -611,6 +731,8 @@ create policy "Acceso publico POS"
       } else {
         const newSession = {
           id: "DAY-" + Date.now(),
+          createdAtTs: Date.now(),
+          monthKey: parseSpanishDateToMonthKey(dateLabel),
           dateLabel,
           dayName: sessionDayName,
           openedAt: state.dayStartedAt || closedAt,
@@ -637,6 +759,8 @@ create policy "Acceso publico POS"
       } else {
         const newCut = {
           id: "CUT-" + Date.now(),
+          createdAtTs: Date.now(),
+          monthKey: parseSpanishDateToMonthKey(dateLabel),
           dateLabel,
           dayName: sessionDayName,
           openedAt: state.dayStartedAt || closedAt,
@@ -835,14 +959,125 @@ create policy "Acceso publico POS"
       `;
     }
 
+    function computeMonthSummaryForKey(targetMonthKey) {
+      const valid = getAllHistoricalAndCurrentOrders().filter(o =>
+        o.status !== "Cancelado" && getRecordMonthKey(o) === targetMonthKey
+      );
+      const sales = valid.reduce((s, o) => s + Number(o.totalSale || 0), 0);
+      const cost = valid.reduce((s, o) => s + Number(o.totalCost || 0), 0);
+      const grossProfit = sales - cost;
+      const monthMovs = (state.cashMovements || []).filter(m => getRecordMonthKey(m) === targetMonthKey);
+      const payroll = monthMovs
+        .filter(m => m.category === "Sueldos / Nómina")
+        .reduce((s, m) => s + Number(m.amount || 0), 0);
+      const expenses = monthMovs
+        .filter(m => m.category === "Gasto Operativo / Insumos" || m.category === "Servicios / Renta")
+        .reduce((s, m) => s + Number(m.amount || 0), 0);
+      const extraIn = monthMovs
+        .filter(m => m.category === "Ingreso Adicional")
+        .reduce((s, m) => s + Number(m.amount || 0), 0);
+      const netFinal = grossProfit + extraIn - payroll - expenses;
+      return {
+        monthKey: targetMonthKey,
+        monthLabel: formatMonthKeyLabel(targetMonthKey),
+        count: valid.length,
+        sales,
+        cost,
+        grossProfit,
+        payroll,
+        expenses,
+        extraIn,
+        netFinal
+      };
+    }
+
+    function runAutoCycleRollover(shouldSync) {
+      const now = new Date();
+      const nowMonth = getCurrentMonthKey(now);
+      const nowWeek = getWedSunWeekKey(now);
+      let changed = false;
+
+      // 1) Cambio automático de Mes Calendario (ej. fin de mes -> día 1 del nuevo mes en $0.00)
+      if (state.activeMonthKey && state.activeMonthKey !== nowMonth) {
+        const prevMonth = state.activeMonthKey;
+        const prevSummary = computeMonthSummaryForKey(prevMonth);
+        if (!Array.isArray(state.monthlyCuts)) state.monthlyCuts = [];
+        const alreadySaved = state.monthlyCuts.some(mc => mc.monthKey === prevMonth);
+        if (!alreadySaved && (prevSummary.count > 0 || prevSummary.sales > 0 || prevSummary.payroll > 0 || prevSummary.expenses > 0)) {
+          state.monthlyCuts.unshift({
+            id: "MONTH-AUTO-" + now.getTime(),
+            monthKey: prevMonth,
+            monthLabel: prevSummary.monthLabel,
+            closedAtDate: now.toLocaleDateString("es-MX"),
+            closedAtTime: now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) + " (Auto)",
+            ordersCount: prevSummary.count,
+            sales: prevSummary.sales,
+            cost: prevSummary.cost,
+            grossProfit: prevSummary.grossProfit,
+            payroll: prevSummary.payroll,
+            expenses: prevSummary.expenses,
+            extraIn: prevSummary.extraIn,
+            netFinal: prevSummary.netFinal
+          });
+          if (state.monthlyCuts.length > 36) state.monthlyCuts.pop();
+        }
+        state.activeMonthKey = nowMonth;
+        state.activeWeekKey = nowWeek;
+        state.weekCycleStartTs = 0;
+        addLiveLog(`Corte automático de mes (${prevSummary.monthLabel}) — Nuevo mes ${formatMonthKeyLabel(nowMonth)} iniciado en $0.00`);
+        changed = true;
+      } else if (!state.activeMonthKey) {
+        state.activeMonthKey = nowMonth;
+        changed = true;
+      }
+
+      // 2) Cambio automático de Semana Operativa Miércoles–Domingo al empezar nueva semana (sin borrar ventas de hoy)
+      if (state.activeWeekKey && state.activeWeekKey !== nowWeek) {
+        state.activeWeekKey = nowWeek;
+        state.weekCycleStartTs = 0;
+        addLiveLog(`Nueva semana Mié–Dom iniciada automáticamente en $0.00 (Acumulado mensual continúa)`);
+        changed = true;
+      } else if (!state.activeWeekKey) {
+        state.activeWeekKey = nowWeek;
+        changed = true;
+      }
+
+      if (changed) {
+        saveLocalOnly();
+        if (shouldSync && hasCloud()) {
+          pushToCloud();
+        }
+      }
+      return changed;
+    }
+
+    function getOrderTimestamp(o) {
+      if (o && typeof o.createdAtTs === "number" && o.createdAtTs > 0) return o.createdAtTs;
+      return 0;
+    }
+
     function getCycleStats() {
-      const valid = getAllHistoricalAndCurrentOrders().filter(o => o.status !== "Cancelado");
+      const currentMonth = getCurrentMonthKey();
+      const currentWeek = getWedSunWeekKey();
+      const weekStartTs = Number(state.weekCycleStartTs || 0);
+      const validAllMonth = getAllHistoricalAndCurrentOrders().filter(o =>
+        o.status !== "Cancelado" && getRecordMonthKey(o) === currentMonth
+      );
+
+      // Semana activa (Miércoles a Domingo): reinicia en automático cada Miércoles (`currentWeek`)
+      const validWeek = validAllMonth.filter(o => {
+        if (getRecordWeekKey(o) !== currentWeek) return false;
+        const ts = getOrderTimestamp(o);
+        if (weekStartTs > 0 && ts > 0 && ts < weekStartTs) return false;
+        return isInWedSunCycle(getOrderDayName(o));
+      });
+
       const byDay = {};
-      ["Jueves", "Viernes", "Sábado", "Domingo", "Lunes", "Martes", "Miércoles"].forEach(d => {
+      ["Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"].forEach(d => {
         byDay[d] = { day: d, ordersCount: 0, sales: 0, cost: 0, profit: 0, deliveredCount: 0 };
       });
 
-      valid.forEach(o => {
+      validWeek.forEach(o => {
         const d = getOrderDayName(o);
         if (!byDay[d]) byDay[d] = { day: d, ordersCount: 0, sales: 0, cost: 0, profit: 0, deliveredCount: 0 };
         byDay[d].ordersCount += 1;
@@ -852,16 +1087,23 @@ create policy "Acceso publico POS"
         if (o.status === "Entregado") byDay[d].deliveredCount += 1;
       });
 
-      const cycleOrders = valid.filter(o => isInThuSunCycle(getOrderDayName(o)));
-      const cycleSales = cycleOrders.reduce((s, o) => s + Number(o.totalSale || 0), 0);
-      const cycleCost = cycleOrders.reduce((s, o) => s + Number(o.totalCost || 0), 0);
+      const cycleSales = validWeek.reduce((s, o) => s + Number(o.totalSale || 0), 0);
+      const cycleCost = validWeek.reduce((s, o) => s + Number(o.totalCost || 0), 0);
       const cycleGrossProfit = cycleSales - cycleCost;
 
-      const cyclePayroll = state.cashMovements
+      const weekMovs = state.cashMovements.filter(m => {
+        if (getRecordMonthKey(m) !== currentMonth) return false;
+        if (getRecordWeekKey(m) !== currentWeek) return false;
+        const mts = Number(m.createdAtTs || m.id || 0);
+        if (weekStartTs > 0 && mts > 0 && mts < weekStartTs) return false;
+        return true;
+      });
+
+      const cyclePayroll = weekMovs
         .filter(m => m.category === "Sueldos / Nómina")
         .reduce((s, m) => s + Number(m.amount || 0), 0);
 
-      const cycleOtherExpenses = state.cashMovements
+      const cycleOtherExpenses = weekMovs
         .filter(m => (m.category === "Gasto Operativo / Insumos" || m.category === "Servicios / Renta"))
         .reduce((s, m) => s + Number(m.amount || 0), 0);
 
@@ -869,7 +1111,7 @@ create policy "Acceso publico POS"
 
       return {
         byDay,
-        cycleOrdersCount: cycleOrders.length,
+        cycleOrdersCount: validWeek.length,
         cycleSales,
         cycleCost,
         cycleGrossProfit,
@@ -877,6 +1119,104 @@ create policy "Acceso publico POS"
         cycleOtherExpenses,
         cycleNetAfterPay
       };
+    }
+
+    function closeWeeklyWedSunCycle() {
+      if (state.role !== "admin") {
+        openAuth("cash");
+        return;
+      }
+      if (state.pendingPrintOrder) {
+        showToast("Termina las 2 impresiones antes de hacer corte semanal.");
+        return;
+      }
+      const cyc = getCycleStats();
+      const msg = `¿Hacer CORTE SEMANAL (Miércoles a Domingo) por ${fmt(cyc.cycleSales)} y reiniciar la semana en $0.00 para empezar la nueva semana?\n\nTodo lo vendido seguirá acumulado intacto en el Corte Mensual Calendario.`;
+      if (!confirm(msg)) return;
+
+      const now = new Date();
+      state.weekCycleStartTs = now.getTime();
+      if (state.orders.length > 0) {
+        // Si quedaron órdenes abiertas en pantalla del día, se archivan en daySessions para seguir en el mes pero salir de la vista activa
+        const dateLabel = state.dayStartedLabel || now.toLocaleDateString("es-MX");
+        const dayName = WEEKDAY_NAMES[now.getDay()];
+        const closedAt = now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        const copyOrd = JSON.parse(JSON.stringify(state.orders));
+        const validO = copyOrd.filter(o => o.status !== "Cancelado");
+        state.daySessions.unshift({
+          id: "DAY-" + now.getTime(),
+          createdAtTs: now.getTime(),
+          monthKey: getCurrentMonthKey(now),
+          dateLabel,
+          dayName,
+          openedAt: state.dayStartedAt || closedAt,
+          closedAt,
+          ordersCount: copyOrd.length,
+          totalSales: validO.reduce((s, o) => s + Number(o.totalSale || 0), 0),
+          orders: copyOrd
+        });
+        state.orders = [];
+        state.lastTicket = null;
+        state.lastKitchenTicket = null;
+        state.inspectedOrderId = null;
+      }
+
+      addLiveLog(`Corte Semanal Mié–Dom realizado (${fmt(cyc.cycleSales)}) — Semana reiniciada en $0.00 (Mes acumulado intacto)`);
+      saveState(true);
+      render();
+      showToast("✓ Corte semanal Mié–Dom listo. Semana reiniciada en $0.00.");
+    }
+
+    function closeMonthlyCalendarCycle() {
+      if (state.role !== "admin") {
+        openAuth("cash");
+        return;
+      }
+      if (state.pendingPrintOrder) {
+        showToast("Termina las 2 impresiones antes de hacer corte mensual.");
+        return;
+      }
+      const fin = getFinancials();
+      const monthLabel = formatMonthKeyLabel(fin.monthKey);
+      const msg = `¿Hacer CORTE MENSUAL CALENDARIO de ${monthLabel} (Ventas: ${fmt(fin.sales)} | Ganancia Real: ${fmt(fin.netFinal)}) y volver a iniciar el mes en $0.00?\n\nSe guardará el historial de este mes en el registro mensual del Administrador.`;
+      if (!confirm(msg)) return;
+
+      const now = new Date();
+      if (!Array.isArray(state.monthlyCuts)) state.monthlyCuts = [];
+      state.monthlyCuts.unshift({
+        id: "MONTH-" + now.getTime(),
+        monthKey: fin.monthKey,
+        monthLabel,
+        closedAtDate: now.toLocaleDateString("es-MX"),
+        closedAtTime: now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        ordersCount: fin.count,
+        sales: fin.sales,
+        cost: fin.cost,
+        grossProfit: fin.grossProfit,
+        payroll: fin.payroll,
+        expenses: fin.expenses,
+        extraIn: fin.extraIn,
+        netFinal: fin.netFinal
+      });
+      if (state.monthlyCuts.length > 36) state.monthlyCuts.pop();
+
+      // Limpiar órdenes, sesiones, cortes diarios y movimientos del mes cerrado para iniciar el nuevo mes calendario en $0.00
+      const closedKey = fin.monthKey;
+      state.orders = state.orders.filter(o => getRecordMonthKey(o) !== closedKey);
+      state.daySessions = (state.daySessions || []).filter(s => getRecordMonthKey(s) !== closedKey);
+      state.dayCuts = (state.dayCuts || []).filter(c => getRecordMonthKey(c) !== closedKey);
+      state.cashMovements = (state.cashMovements || []).filter(m => getRecordMonthKey(m) !== closedKey);
+
+      state.activeMonthKey = getCurrentMonthKey(now);
+      state.weekCycleStartTs = now.getTime();
+      state.lastTicket = null;
+      state.lastKitchenTicket = null;
+      state.inspectedOrderId = null;
+
+      addLiveLog(`Corte Mensual Calendario (${monthLabel}) guardado — Nuevo mes iniciado en $0.00`);
+      saveState(true);
+      render();
+      showToast(`✓ Corte mensual de ${monthLabel} realizado. Contador en $0.00.`);
     }
 
     function clearKitchenOrdersForNewDay(onlyDelivered) {
@@ -890,7 +1230,7 @@ create policy "Acceso publico POS"
       }
       const msg = onlyDelivered
         ? "¿Borrar las comandas ya marcadas como ENTREGADO para limpiar la pantalla?"
-        : "¿Hacer corte y borrar TODAS las comandas/órdenes para iniciar una nueva venta por día? (El menú y configuración se mantienen)";
+        : "¿Borrar las comandas actuales de la pantalla para iniciar venta del día? (El acumulado semanal y mensual se conserva)";
       if (!confirm(msg)) return;
 
       if (onlyDelivered) {
@@ -907,7 +1247,7 @@ create policy "Acceso publico POS"
         state.lastTicket = null;
         state.lastKitchenTicket = null;
         state.inspectedOrderId = null;
-        addLiveLog(`Corte de ${todayLabel} (${fmt(totalCut)}) — Comandas borradas para iniciar venta del día`);
+        addLiveLog(`Pantalla limpia (${todayLabel} ${fmt(totalCut)})`);
       }
       saveState(true);
       render();
@@ -923,14 +1263,17 @@ create policy "Acceso publico POS"
         showToast("Termina las 2 impresiones antes de borrar pruebas.");
         return;
       }
-      const msg = "¿Borrar TODAS las órdenes, días anteriores, cortes y movimientos de prueba para dejar todo en $0.00 y empezar limpio el Jueves? (Tu menú, precios, stock y contraseñas se conservan intactos)";
+      const msg = "¿Borrar TODAS las órdenes, días anteriores, cortes y movimientos de prueba para dejar todo en $0.00 y empezar limpio el Miércoles? (Tu menú, precios, stock y contraseñas se conservan intactos)";
       if (!confirm(msg)) return;
 
       const now = new Date();
       state.orders = [];
       state.daySessions = [];
       state.dayCuts = [];
+      state.monthlyCuts = [];
       state.cashMovements = [];
+      state.activeMonthKey = getCurrentMonthKey(now);
+      state.weekCycleStartTs = now.getTime();
       state.lastTicket = null;
       state.lastKitchenTicket = null;
       state.inspectedOrderId = null;
@@ -940,10 +1283,10 @@ create policy "Acceso publico POS"
       state.dayStartedAt = now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       state.dayStartedLabel = now.toLocaleDateString("es-MX");
 
-      addLiveLog("Datos de prueba borrados — Sistema en $0.00 listo para iniciar el Jueves");
+      addLiveLog("Datos de prueba borrados — Sistema en $0.00 listo para iniciar el Miércoles");
       saveLocalOnly();
       render();
-      showToast("✓ Pruebas borradas. Todo listo en $0.00 para el Jueves.");
+      showToast("✓ Pruebas borradas. Todo listo en $0.00.");
       if (hasCloud()) {
         pushToCloud();
       }
@@ -976,7 +1319,9 @@ create policy "Acceso publico POS"
       if (amount <= 0) return;
       const now = new Date();
       state.cashMovements.unshift({
-        id: Date.now(),
+        id: now.getTime(),
+        createdAtTs: now.getTime(),
+        monthKey: getCurrentMonthKey(now),
         date: now.toLocaleDateString("es-MX"),
         dayName: WEEKDAY_NAMES[now.getDay()],
         time: now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
@@ -994,7 +1339,10 @@ create policy "Acceso publico POS"
 
 
     function getProductSalesRanking() {
-      const valid = getAllHistoricalAndCurrentOrders().filter(o => o.status !== "Cancelado");
+      const currentMonth = state.activeMonthKey || getCurrentMonthKey();
+      const valid = getAllHistoricalAndCurrentOrders().filter(o =>
+        o.status !== "Cancelado" && getRecordMonthKey(o) === currentMonth
+      );
       const map = new Map();
 
       state.products.forEach(p => {
@@ -1051,19 +1399,19 @@ create policy "Acceso publico POS"
       const rank = getProductSalesRanking();
       const top5 = rank.mostSold.slice(0, 5);
       const bottom5 = rank.leastSold.slice(0, 5);
-      const daysOrder = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"];
+      const daysOrder = ["Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"];
 
       return `
         <div class="bg-white p-5 rounded-2xl border-2 border-[#081736] space-y-5 text-xs">
           <div>
-            <div class="text-[10px] font-bold uppercase text-amber-600">Análisis de Ventas y Rotación</div>
-            <h3 class="font-black text-[#081736] text-base">Venta por Día y Productos Más / Menos Vendidos</h3>
-            <p class="text-slate-500 text-[11px]">Revisa cuánto se vende cada día y qué productos tienen mayor o menor salida en las órdenes registradas.</p>
+            <div class="text-[10px] font-bold uppercase text-amber-600">Análisis de Ventas y Rotación (Semana Mié–Dom y Mes Actual)</div>
+            <h3 class="font-black text-[#081736] text-base">Venta por Día (Miércoles a Domingo) y Productos Más / Menos Vendidos</h3>
+            <p class="text-slate-500 text-[11px]">Desglose diario de la semana operativa (Miércoles a Domingo) y rotación de productos en el mes calendario activo.</p>
           </div>
 
           <div class="space-y-2">
-            <div class="font-black text-[#081736] text-xs">Venta por Día</div>
-            <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
+            <div class="font-black text-[#081736] text-xs">Venta por Día (Miércoles a Domingo)</div>
+            <div class="grid grid-cols-2 sm:grid-cols-5 gap-2">
               ${daysOrder.map(d => {
                 const st = cyc.byDay[d] || { day: d, ordersCount: 0, sales: 0, profit: 0 };
                 const isHighlight = d === "Domingo";
@@ -1083,7 +1431,7 @@ create policy "Acceso publico POS"
 
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
             <div class="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50/40 space-y-2">
-              <div class="font-black text-emerald-900 text-xs">🔥 Productos Más Vendidos</div>
+              <div class="font-black text-emerald-900 text-xs">🔥 Productos Más Vendidos (Mes)</div>
               <div class="divide-y divide-emerald-100">
                 ${top5.map((p, i) => `
                   <div class="py-1.5 flex justify-between items-center gap-2">
@@ -1101,7 +1449,7 @@ create policy "Acceso publico POS"
             </div>
 
             <div class="p-3.5 rounded-xl border border-amber-200 bg-amber-50/40 space-y-2">
-              <div class="font-black text-amber-950 text-xs">🐢 Productos Menos Vendidos</div>
+              <div class="font-black text-amber-950 text-xs">🐢 Productos Menos Vendidos (Mes)</div>
               <div class="divide-y divide-amber-100">
                 ${bottom5.map((p, i) => `
                   <div class="py-1.5 flex justify-between items-center gap-2">
@@ -1123,30 +1471,7 @@ create policy "Acceso publico POS"
     }
 
     function getFinancials() {
-      const valid = getAllHistoricalAndCurrentOrders().filter(o => o.status !== "Cancelado");
-      const sales = valid.reduce((s, o) => s + o.totalSale, 0);
-      const cost = valid.reduce((s, o) => s + o.totalCost, 0);
-      const grossProfit = sales - cost;
-      const payroll = state.cashMovements
-        .filter(m => m.category === "Sueldos / Nómina")
-        .reduce((s, m) => s + m.amount, 0);
-      const expenses = state.cashMovements
-        .filter(m => m.category === "Gasto Operativo / Insumos" || m.category === "Servicios / Renta")
-        .reduce((s, m) => s + m.amount, 0);
-      const extraIn = state.cashMovements
-        .filter(m => m.category === "Ingreso Adicional")
-        .reduce((s, m) => s + m.amount, 0);
-      const netFinal = grossProfit + extraIn - payroll - expenses;
-      return {
-        count: valid.length,
-        sales,
-        cost,
-        grossProfit,
-        payroll,
-        expenses,
-        extraIn,
-        netFinal
-      };
+      return computeMonthSummaryForKey(getCurrentMonthKey());
     }
 
     async function handleSaveCloud(e) {
@@ -1649,6 +1974,9 @@ create policy "Acceso publico POS"
       const nowOrder = new Date();
       const order = {
         id: folio,
+        createdAtTs: nowOrder.getTime(),
+        monthKey: getCurrentMonthKey(nowOrder),
+        weekKey: getWedSunWeekKey(nowOrder),
         orderName: cleanOrderName,
         dayName: WEEKDAY_NAMES[nowOrder.getDay()],
         date: nowOrder.toLocaleDateString("es-MX"),
@@ -2281,10 +2609,15 @@ create policy "Acceso publico POS"
       const amount = parseFloat(f.mAmount.value) || 0;
       const fromDrawer = f.mDrawer.checked;
       if (!concept || amount <= 0) return;
+      const nowMov = new Date();
       state.cashMovements.unshift({
-        id: Date.now(),
-        date: new Date().toLocaleDateString("es-MX"),
-        time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        id: nowMov.getTime(),
+        createdAtTs: nowMov.getTime(),
+        monthKey: getCurrentMonthKey(nowMov),
+        weekKey: getWedSunWeekKey(nowMov),
+        dayName: WEEKDAY_NAMES[nowMov.getDay()],
+        date: nowMov.toLocaleDateString("es-MX"),
+        time: nowMov.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
         category,
         concept,
         amount,
@@ -2735,7 +3068,7 @@ create policy "Acceso publico POS"
               <button onclick="goTab('live')" class="px-3 py-1.5 rounded-lg ${state.activeTab === "live" ? "bg-amber-400 text-[#081736]" : "text-white hover:bg-white/10"}">📡 En Vivo</button>
               <button onclick="goTab('analytics')" class="px-3 py-1.5 rounded-lg ${state.activeTab === "analytics" ? "bg-amber-400 text-[#081736]" : "text-slate-300 hover:bg-white/10"}">📈 Rotación y Ventas ${!isAdmin ? "🔒" : ""}</button>
               <button onclick="goTab('inventory')" class="px-3 py-1.5 rounded-lg ${state.activeTab === "inventory" ? "bg-amber-400 text-[#081736]" : "text-white hover:bg-white/10"}">📦 Inventario</button>
-              <button onclick="goTab('cash')" class="px-3 py-1.5 rounded-lg ${state.activeTab === "cash" ? "bg-amber-400 text-[#081736]" : "text-slate-300 hover:bg-white/10"}">💰 Corte y Sueldos Lun–Dom ${!isAdmin ? "🔒" : ""}</button>
+              <button onclick="goTab('cash')" class="px-3 py-1.5 rounded-lg ${state.activeTab === "cash" ? "bg-amber-400 text-[#081736]" : "text-slate-300 hover:bg-white/10"}">💰 Corte Mié–Dom y Mensual ${!isAdmin ? "🔒" : ""}</button>
               <button onclick="goTab('printer')" class="px-3 py-1.5 rounded-lg ${state.activeTab === "printer" ? "bg-amber-400 text-[#081736]" : "text-white hover:bg-white/10"}">🖨️ Bluetooth 58mm</button>
             </div>
           </nav>
@@ -2766,10 +3099,10 @@ create policy "Acceso publico POS"
 
         ${isAdmin ? `
           <section class="max-w-7xl mx-auto px-4 pt-4 grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
-            <div class="bg-white p-3 rounded-xl border"><div class="text-slate-500">Ventas</div><div class="text-lg font-black">${fmt(fin.sales)}</div></div>
-            <div class="bg-emerald-50 p-3 rounded-xl border border-emerald-200"><div class="text-emerald-800">Ganancia Ventas</div><div class="text-lg font-black text-emerald-700">${fmt(fin.grossProfit)}</div></div>
-            <div class="bg-purple-50 p-3 rounded-xl border border-purple-200"><div class="text-purple-800">- Sueldos y Gastos</div><div class="text-lg font-black text-purple-800">${fmt(fin.payroll + fin.expenses)}</div></div>
-            <div class="bg-[#081736] text-white p-3 rounded-xl border-2 border-amber-400"><div class="text-amber-300 font-bold">Ganancia Real Final</div><div class="text-lg font-black text-emerald-400">${fmt(fin.netFinal)}</div></div>
+            <div class="bg-white p-3 rounded-xl border"><div class="text-slate-500">Ventas Mes (${esc(fin.monthLabel)})</div><div class="text-lg font-black">${fmt(fin.sales)}</div></div>
+            <div class="bg-emerald-50 p-3 rounded-xl border border-emerald-200"><div class="text-emerald-800">Ganancia Mes</div><div class="text-lg font-black text-emerald-700">${fmt(fin.grossProfit)}</div></div>
+            <div class="bg-purple-50 p-3 rounded-xl border border-purple-200"><div class="text-purple-800">- Sueldos y Gastos Mes</div><div class="text-lg font-black text-purple-800">${fmt(fin.payroll + fin.expenses)}</div></div>
+            <div class="bg-[#081736] text-white p-3 rounded-xl border-2 border-amber-400"><div class="text-amber-300 font-bold">Ganancia Real Mes (${esc(fin.monthLabel)})</div><div class="text-lg font-black text-emerald-400">${fmt(fin.netFinal)}</div></div>
           </section>
         ` : ""}
 
@@ -3241,40 +3574,40 @@ create policy "Acceso publico POS"
               <div class="bg-[#081736] text-white p-5 rounded-2xl border-2 border-amber-400 space-y-3 text-xs">
                 <div class="flex flex-wrap justify-between items-center gap-2 border-b border-white/15 pb-3">
                   <div>
-                    <div class="text-[10px] font-bold uppercase text-amber-300">Semana Completa (Lunes a Domingo) • Corte los Domingos</div>
-                    <h2 class="font-black text-base sm:text-lg">Corte Semanal Lun–Dom y Pago de Sueldos del Domingo</h2>
-                    <p class="text-slate-300 text-[11px]">Acumula toda la semana de lunes a domingo para hacer corte los domingos, registrar sueldos y cerrar el ciclo semanal.</p>
+                    <div class="text-[10px] font-bold uppercase text-amber-300">Semana Operativa: Miércoles a Domingo • Corte Semanal a $0.00</div>
+                    <h2 class="font-black text-base sm:text-lg">Corte Semanal Miércoles–Domingo y Sueldos del Domingo</h2>
+                    <p class="text-slate-300 text-[11px]">Ventas de Miércoles a Domingo. Al iniciar la nueva semana vuelve a $0.00 en automático, mientras todo sigue acumulado en el Mes Calendario.</p>
                   </div>
                   <div class="flex flex-wrap gap-2">
                     <button type="button" onclick="resetAllTestDataForThursday()" class="bg-rose-600 hover:bg-rose-500 text-white font-black px-3.5 py-2 rounded-xl text-xs">
-                      🧹 Borrar Pruebas (Iniciar Jueves en $0)
+                      🧹 Borrar Pruebas (Todo en $0)
                     </button>
-                    <button type="button" onclick="clearKitchenOrdersForNewDay(false)" class="bg-amber-400 hover:bg-amber-300 text-[#081736] font-black px-3.5 py-2 rounded-xl text-xs">
-                      🗑️ Corte de Domingo y Borrar Comandas
+                    <button type="button" onclick="closeWeeklyWedSunCycle()" class="bg-amber-400 hover:bg-amber-300 text-[#081736] font-black px-3.5 py-2 rounded-xl text-xs">
+                      🔄 Corte Semana Mié–Dom (Reiniciar a $0)
                     </button>
                   </div>
                 </div>
 
                 <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                   <div class="bg-white/10 p-3 rounded-xl">
-                    <div class="text-amber-200 text-[11px]">Ventas Semana Lun–Dom (${cyc.cycleOrdersCount} órdenes)</div>
+                    <div class="text-amber-200 text-[11px]">Ventas Semana Mié–Dom (${cyc.cycleOrdersCount} órdenes)</div>
                     <div class="text-lg font-black">${fmt(cyc.cycleSales)}</div>
                   </div>
                   <div class="bg-white/10 p-3 rounded-xl">
-                    <div class="text-emerald-300 text-[11px]">Ganancia Bruta Semanal</div>
+                    <div class="text-emerald-300 text-[11px]">Ganancia Bruta Semana</div>
                     <div class="text-lg font-black text-emerald-300">${fmt(cyc.cycleGrossProfit)}</div>
                   </div>
                   <div class="bg-white/10 p-3 rounded-xl">
-                    <div class="text-purple-200 text-[11px]">Sueldos / Nómina Semanal</div>
+                    <div class="text-purple-200 text-[11px]">Sueldos / Nómina Semana</div>
                     <div class="text-lg font-black text-purple-300">-${fmt(cyc.cyclePayroll)}</div>
                   </div>
                   <div class="bg-emerald-500/20 border border-emerald-400 p-3 rounded-xl">
-                    <div class="text-amber-300 text-[11px] font-bold">Saldo Neto al Corte (Domingo)</div>
+                    <div class="text-amber-300 text-[11px] font-bold">Saldo Neto Semana (Domingo)</div>
                     <div class="text-lg font-black text-emerald-300">${fmt(cyc.cycleNetAfterPay)}</div>
                   </div>
                 </div>
 
-                <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 pt-1">
+                <div class="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1">
                   ${FULL_WEEK_DAYS.map(d => {
                     const st = cyc.byDay[d] || { ordersCount: 0, sales: 0, profit: 0 };
                     const isCutDay = d === "Domingo";
@@ -3293,14 +3626,23 @@ create policy "Acceso publico POS"
               </div>
 
               <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
-                <div class="lg:col-span-6 bg-white p-4 rounded-2xl border space-y-2.5 text-xs">
-                  <h3 class="font-black text-[#081736] text-base">Ganancia General Después de Costos, Sueldos y Gastos</h3>
-                  <div class="flex justify-between"><span>Ventas Totales:</span><b>${fmt(fin.sales)}</b></div>
-                  <div class="flex justify-between"><span>(-) Costo Insumos:</span><b>-${fmt(fin.cost)}</b></div>
-                  <div class="flex justify-between text-emerald-700 font-bold"><span>Ganancia de Ventas:</span><span>${fmt(fin.grossProfit)}</span></div>
-                  <div class="flex justify-between text-purple-800 font-bold"><span>(-) Sueldos / Nómina:</span><span>-${fmt(fin.payroll)}</span></div>
-                  <div class="flex justify-between text-rose-700 font-bold"><span>(-) Otros Gastos:</span><span>-${fmt(fin.expenses)}</span></div>
-                  <div class="flex justify-between text-base font-black pt-2 border-t text-[#081736]"><span>GANANCIA REAL FINAL:</span><span>${fmt(fin.netFinal)}</span></div>
+                <div class="lg:col-span-6 bg-white p-4 rounded-2xl border-2 border-[#081736] space-y-2.5 text-xs">
+                  <div class="flex flex-wrap justify-between items-start gap-2 border-b pb-2.5">
+                    <div>
+                      <div class="text-[10px] font-bold uppercase text-amber-600">Solo Administrador • Mes Completo Calendario</div>
+                      <h3 class="font-black text-[#081736] text-base">Acumulado Mes Calendario: ${esc(fin.monthLabel)}</h3>
+                    </div>
+                    <button type="button" onclick="closeMonthlyCalendarCycle()" class="bg-[#081736] hover:bg-[#0d2352] text-amber-400 font-black px-3 py-1.5 rounded-xl text-[11px]">
+                      📅 Corte Mes Calendario (Reiniciar a $0)
+                    </button>
+                  </div>
+                  <div class="flex justify-between"><span>Órdenes del Mes (${esc(fin.monthLabel)}):</span><b>${fin.count} órdenes</b></div>
+                  <div class="flex justify-between"><span>Ventas Totales del Mes:</span><b>${fmt(fin.sales)}</b></div>
+                  <div class="flex justify-between"><span>(-) Costo Insumos del Mes:</span><b>-${fmt(fin.cost)}</b></div>
+                  <div class="flex justify-between text-emerald-700 font-bold"><span>Ganancia de Ventas del Mes:</span><span>${fmt(fin.grossProfit)}</span></div>
+                  <div class="flex justify-between text-purple-800 font-bold"><span>(-) Sueldos / Nómina del Mes:</span><span>-${fmt(fin.payroll)}</span></div>
+                  <div class="flex justify-between text-rose-700 font-bold"><span>(-) Otros Gastos del Mes:</span><span>-${fmt(fin.expenses)}</span></div>
+                  <div class="flex justify-between text-base font-black pt-2 border-t text-[#081736]"><span>GANANCIA REAL MES (${esc(fin.monthLabel.toUpperCase())}):</span><span>${fmt(fin.netFinal)}</span></div>
 
                   <form onsubmit="quickPaySundayPayroll(event)" class="pt-3 border-t space-y-2 bg-purple-50/70 p-3 rounded-xl border border-purple-200">
                     <div class="font-black text-purple-950">Pago Rápido de Sueldos del Domingo (al Corte)</div>
@@ -3333,7 +3675,7 @@ create policy "Acceso publico POS"
                   <div class="divide-y max-h-56 overflow-y-auto">
                     ${state.cashMovements.map(m => `
                       <div class="py-2 flex justify-between items-center">
-                        <span><b>${esc(m.category)}</b> (${esc(m.dayName || "")}): ${esc(m.concept)}</span>
+                        <span><b>${esc(m.category)}</b> (${esc(m.dayName || "")} ${esc(m.date || "")}): ${esc(m.concept)}</span>
                         <span class="font-bold">${fmt(m.amount)}</span>
                       </div>
                     `).join("")}
@@ -3341,32 +3683,57 @@ create policy "Acceso publico POS"
                 </div>
               </div>
 
-              <div class="bg-white p-4 rounded-2xl border space-y-2.5 text-xs">
-                <div class="flex flex-wrap justify-between items-center gap-2">
+              <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div class="bg-white p-4 rounded-2xl border space-y-2.5 text-xs">
                   <div>
-                    <h3 class="font-black text-[#081736] text-base">Historial de Cortes Realizados al Cerrar Día</h3>
-                    <p class="text-slate-500 text-[11px]">Cada vez que cierras el día con el botón <b>⏹️ Cerrar Día</b>, se registra aquí el corte de ese día.</p>
+                    <h3 class="font-black text-[#081736] text-base">Historial de Cortes Mensuales Calendario</h3>
+                    <p class="text-slate-500 text-[11px]">Se cierra y reinicia a $0.00 automáticamente al cambiar de mes calendario (solo visible para Administrador).</p>
                   </div>
+                  ${(!state.monthlyCuts || state.monthlyCuts.length === 0)
+                    ? `<p class="text-slate-400 py-3">Aún no se han cerrado meses calendario.</p>`
+                    : `<div class="divide-y max-h-60 overflow-y-auto">
+                        ${state.monthlyCuts.map(mc => `
+                          <div class="py-2.5 flex flex-wrap justify-between items-center gap-2">
+                            <div>
+                              <span class="font-black text-[#081736] text-sm">${esc(mc.monthLabel)}</span>
+                              <span class="text-slate-400 ml-1">(${esc(mc.closedAtDate)} ${esc(mc.closedAtTime)})</span>
+                              <div class="text-[11px] text-slate-600">${mc.ordersCount} órdenes • Sueldos/Gastos: -${fmt((mc.payroll || 0) + (mc.expenses || 0))}</div>
+                            </div>
+                            <div class="font-extrabold text-right">
+                              <div class="text-slate-900">Venta Mes: ${fmt(mc.sales)}</div>
+                              <div class="text-emerald-700">Ganancia Real: ${fmt(mc.netFinal)}</div>
+                            </div>
+                          </div>
+                        `).join("")}
+                      </div>`
+                  }
                 </div>
-                ${(!state.dayCuts || state.dayCuts.length === 0)
-                  ? `<p class="text-slate-400 py-3">Aún no se han registrado cortes al cerrar el día.</p>`
-                  : `<div class="divide-y max-h-60 overflow-y-auto">
-                      ${state.dayCuts.map(c => `
-                        <div class="py-2 flex flex-wrap justify-between items-center gap-2">
-                          <div>
-                            <span class="font-black text-[#081736]">${esc(c.dayName)} ${esc(c.dateLabel)}</span>
-                            <span class="text-slate-400 ml-1">(${esc(c.openedAt)} - ${esc(c.closedAt)})</span>
-                            ${c.isSundayCut ? `<span class="ml-2 px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-900">Corte Domingo</span>` : `<span class="ml-2 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700">Corte Día</span>`}
-                            <span class="text-slate-600 ml-2">${c.ordersCount} ord.</span>
+
+                <div class="bg-white p-4 rounded-2xl border space-y-2.5 text-xs">
+                  <div>
+                    <h3 class="font-black text-[#081736] text-base">Historial de Cortes Diarios Realizados</h3>
+                    <p class="text-slate-500 text-[11px]">Cada vez que cierras el día con <b>⏹️ Cerrar Día</b>, se registra aquí y suma al mes.</p>
+                  </div>
+                  ${(!state.dayCuts || state.dayCuts.length === 0)
+                    ? `<p class="text-slate-400 py-3">Aún no se han registrado cortes diarios.</p>`
+                    : `<div class="divide-y max-h-60 overflow-y-auto">
+                        ${state.dayCuts.map(c => `
+                          <div class="py-2 flex flex-wrap justify-between items-center gap-2">
+                            <div>
+                              <span class="font-black text-[#081736]">${esc(c.dayName)} ${esc(c.dateLabel)}</span>
+                              <span class="text-slate-400 ml-1">(${esc(c.openedAt)} - ${esc(c.closedAt)})</span>
+                              ${c.isSundayCut ? `<span class="ml-2 px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-900">Corte Domingo</span>` : `<span class="ml-2 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-700">Corte Día</span>`}
+                              <span class="text-slate-600 ml-2">${c.ordersCount} ord.</span>
+                            </div>
+                            <div class="font-extrabold text-right">
+                              <span class="text-slate-900">Venta: ${fmt(c.totalSales)}</span>
+                              <span class="text-emerald-700 ml-2">Ganancia: ${fmt(c.profit)}</span>
+                            </div>
                           </div>
-                          <div class="font-extrabold text-right">
-                            <span class="text-slate-900">Venta: ${fmt(c.totalSales)}</span>
-                            <span class="text-emerald-700 ml-2">Ganancia: ${fmt(c.profit)}</span>
-                          </div>
-                        </div>
-                      `).join("")}
-                    </div>`
-                }
+                        `).join("")}
+                      </div>`
+                  }
+                </div>
               </div>
             </div>
             ${renderSalesByDayAndProductsCard()}
@@ -3396,6 +3763,7 @@ create policy "Acceso publico POS"
     }
 
     try {
+      runAutoCycleRollover(false);
       render();
     } catch (bootErr) {
       const appEl = document.getElementById("app");
@@ -3412,6 +3780,9 @@ create policy "Acceso publico POS"
       pullFromCloud(true);
     }
     setInterval(() => {
+      if (runAutoCycleRollover(true)) {
+        render();
+      }
       if (hasCloud()) {
         pullFromCloud(false);
       }
