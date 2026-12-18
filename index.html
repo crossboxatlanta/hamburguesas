@@ -41,8 +41,11 @@
     const PRESET_SUPABASE_ANON_KEY = "";
     const SYNC_ROOM_ID = "the_twins_main";
 
-    const STORAGE_KEY = "the_twins_pos_v45_cloud";
+    const STORAGE_KEY = "the_twins_pos_v48_cloud";
     const LEGACY_STORAGE_KEYS = [
+      "the_twins_pos_v47_cloud",
+      "the_twins_pos_v46_cloud",
+      "the_twins_pos_v45_cloud",
       "the_twins_pos_v44_cloud",
       "the_twins_pos_v43_cloud",
       "the_twins_pos_v42_cloud",
@@ -526,6 +529,9 @@ create policy "Acceso publico POS"
       return `W-${y}-${m}-${day}`;
     }
 
+    // Fecha de inicio real de operación: Miércoles 9 de diciembre de 2026 (00:00:00)
+    const OFFICIAL_START_MS = new Date(2026, 11, 9, 0, 0, 0, 0).getTime();
+
     function parseFlexibleDateObj(str) {
       if (!str || typeof str !== "string") return null;
       const parts = str.trim().split("/");
@@ -551,15 +557,31 @@ create policy "Acceso publico POS"
       return new Date(yyyy, b - 1, a, 12, 0, 0);
     }
 
-    function getRecordWeekKey(rec) {
-      if (rec && rec.weekKey) return rec.weekKey;
-      if (rec && typeof rec.createdAtTs === "number" && rec.createdAtTs > 0) {
-        return getWedSunWeekKey(new Date(rec.createdAtTs));
+    function getRecordDateObj(rec) {
+      if (!rec) return null;
+      if (typeof rec.createdAtTs === "number" && rec.createdAtTs > 0) {
+        return new Date(rec.createdAtTs);
       }
-      const str = (rec && (rec.date || rec.sessionDate || rec.dateLabel)) || "";
+      const str = rec.date || rec.sessionDate || rec.dateLabel || "";
       const parsedD = parseFlexibleDateObj(str);
-      if (parsedD) return getWedSunWeekKey(parsedD);
-      return getWedSunWeekKey(new Date());
+      if (parsedD) return parsedD;
+      return null;
+    }
+
+    function isOnOrAfterOfficialStart(rec) {
+      const dObj = getRecordDateObj(rec);
+      if (!dObj) {
+        // Si un registro antiguo no tiene fecha ni timestamp, solo se considera de hoy si su dayName coincide con hoy o no es prueba vieja
+        return false;
+      }
+      return dObj.getTime() >= OFFICIAL_START_MS;
+    }
+
+    function getRecordWeekKey(rec) {
+      const dObj = getRecordDateObj(rec);
+      if (dObj) return getWedSunWeekKey(dObj);
+      if (rec && rec.weekKey) return rec.weekKey;
+      return "W-OLD";
     }
 
     function formatMonthKeyLabel(monthKey) {
@@ -585,6 +607,8 @@ create policy "Acceso publico POS"
     }
 
     function getOrderDayName(order) {
+      const dObj = getRecordDateObj(order);
+      if (dObj) return WEEKDAY_NAMES[dObj.getDay()];
       if (order && order.dayName) return order.dayName;
       return WEEKDAY_NAMES[new Date().getDay()];
     }
@@ -950,6 +974,12 @@ create policy "Acceso publico POS"
                         class="bg-amber-400 hover:bg-amber-300 text-[#081736] px-2.5 py-1.5 rounded-lg font-black text-[11px]">
                         🖨️ Reimprimir
                       </button>
+                      ${state.role === "admin" ? `
+                        <button type="button" data-sid="${esc(activeSess.dateLabel)}" data-oid="${o.id}" onclick="deleteHistoricalOrderAdmin(this.dataset.sid, this.dataset.oid)"
+                          class="bg-rose-100 hover:bg-rose-200 text-rose-800 px-2.5 py-1.5 rounded-lg font-black text-[11px]">
+                          🗑️ Borrar
+                        </button>
+                      ` : ""}
                     </div>
                   </div>
                 `).join("")}
@@ -961,12 +991,12 @@ create policy "Acceso publico POS"
 
     function computeMonthSummaryForKey(targetMonthKey) {
       const valid = getAllHistoricalAndCurrentOrders().filter(o =>
-        o.status !== "Cancelado" && getRecordMonthKey(o) === targetMonthKey
+        o.status !== "Cancelado" && isOnOrAfterOfficialStart(o) && getRecordMonthKey(o) === targetMonthKey
       );
       const sales = valid.reduce((s, o) => s + Number(o.totalSale || 0), 0);
       const cost = valid.reduce((s, o) => s + Number(o.totalCost || 0), 0);
       const grossProfit = sales - cost;
-      const monthMovs = (state.cashMovements || []).filter(m => getRecordMonthKey(m) === targetMonthKey);
+      const monthMovs = (state.cashMovements || []).filter(m => isOnOrAfterOfficialStart(m) && getRecordMonthKey(m) === targetMonthKey);
       const payroll = monthMovs
         .filter(m => m.category === "Sueldos / Nómina")
         .reduce((s, m) => s + Number(m.amount || 0), 0);
@@ -1061,7 +1091,7 @@ create policy "Acceso publico POS"
       const currentWeek = getWedSunWeekKey();
       const weekStartTs = Number(state.weekCycleStartTs || 0);
       const validAllMonth = getAllHistoricalAndCurrentOrders().filter(o =>
-        o.status !== "Cancelado" && getRecordMonthKey(o) === currentMonth
+        o.status !== "Cancelado" && isOnOrAfterOfficialStart(o) && getRecordMonthKey(o) === currentMonth
       );
 
       // Semana activa (Miércoles a Domingo): reinicia en automático cada Miércoles (`currentWeek`)
@@ -1092,6 +1122,7 @@ create policy "Acceso publico POS"
       const cycleGrossProfit = cycleSales - cycleCost;
 
       const weekMovs = state.cashMovements.filter(m => {
+        if (!isOnOrAfterOfficialStart(m)) return false;
         if (getRecordMonthKey(m) !== currentMonth) return false;
         if (getRecordWeekKey(m) !== currentWeek) return false;
         const mts = Number(m.createdAtTs || m.id || 0);
@@ -1341,7 +1372,7 @@ create policy "Acceso publico POS"
     function getProductSalesRanking() {
       const currentMonth = state.activeMonthKey || getCurrentMonthKey();
       const valid = getAllHistoricalAndCurrentOrders().filter(o =>
-        o.status !== "Cancelado" && getRecordMonthKey(o) === currentMonth
+        o.status !== "Cancelado" && isOnOrAfterOfficialStart(o) && getRecordMonthKey(o) === currentMonth
       );
       const map = new Map();
 
@@ -2010,6 +2041,26 @@ create policy "Acceso publico POS"
       addLiveLog(`${cleanOrderName} (#${folio}) cobrada por ${fmt(totalSale)}`);
       saveState(true);
       render();
+
+      // Impresión directa automática al cobrar:
+      // 1) Si hay impresora Bluetooth vinculada (btChar / btDevice), envía directo sin diálogo: Ticket Cliente y luego Comanda Cocina.
+      // 2) Si no hay Bluetooth vinculado aún, abre la impresión 58mm del sistema automáticamente para el Ticket del Cliente.
+      if (btChar || btDevice) {
+        (async () => {
+          const okCust = await sendTextBT(getCustomerReceiptText(order), `Ticket Cliente ${order.orderName} (#${order.id})`, true);
+          if (okCust) {
+            await new Promise(r => setTimeout(r, 350));
+            await sendTextBT(getKitchenReceiptText(order), `Comanda Cocina ${order.orderName} (#${order.id})`, true);
+            showToast(`✓ Orden #${order.id}: Ticket y Comanda enviados por BT`);
+          } else {
+            printCustomer58System(order);
+          }
+        })();
+      } else {
+        setTimeout(() => {
+          printCustomer58System(order);
+        }, 150);
+      }
     }
 
     async function runMandatoryStep1Customer(method) {
@@ -2053,6 +2104,138 @@ create policy "Acceso publico POS"
       showToast("✓ Ambos tickets impresos. Lista la siguiente orden.");
       saveState(false);
       render();
+    }
+
+
+    function restoreStockForOrder(ord) {
+      if (!ord || !Array.isArray(ord.items)) return;
+      ord.items.forEach(item => {
+        const p = state.products.find(x => x.id === item.prodId);
+        if (!p) return;
+        const qty = Number(item.qty || 0);
+        if (qty <= 0) return;
+        if (p.kind === "jarrito" && item.flavorName) {
+          const fl = (p.flavors || []).find(f => f.name === item.flavorName);
+          if (fl) {
+            const prev = Number(fl.stock || 0);
+            fl.stock = prev + qty;
+            addInvLog("Devolución por Eliminación", `Jarrito ${fl.name}`, `Orden #${ord.id} eliminada: +${qty} (${prev} -> ${fl.stock})`);
+          }
+        } else if (p.kind === "burger" && item.meatName && !p.infinite) {
+          ensureBurgerMeatsStructure([p]);
+          const mt = (p.meats || []).find(m => m.name === item.meatName);
+          if (mt) {
+            const prev = Number(mt.stock || 0);
+            mt.stock = prev + qty;
+            p.stock = getTotalStock(p);
+            addInvLog("Devolución por Eliminación", `Hamburguesa ${mt.name}`, `Orden #${ord.id} eliminada: +${qty} (${prev} -> ${mt.stock})`);
+          }
+        } else if (!p.infinite) {
+          const prev = Number(p.stock || 0);
+          p.stock = prev + qty;
+          addInvLog("Devolución por Eliminación", p.name, `Orden #${ord.id} eliminada: +${qty} (${prev} -> ${p.stock})`);
+        }
+      });
+    }
+
+    function deleteOrderAdmin(orderId) {
+      if (state.role !== "admin") {
+        openAuth(null);
+        return;
+      }
+      const targetId = Number(orderId);
+      const ord = state.orders.find(o => Number(o.id) === targetId);
+      if (!ord) {
+        showToast("No se encontró el pedido en la lista del día.");
+        return;
+      }
+      const msg = `¿ELIMINAR el pedido "${ord.orderName}" (#${ord.id}) por ${fmt(ord.totalSale)}?
+
+• Solo el Administrador puede hacer esto.
+• Se descontará del total del día, semana y mes.
+• Se regresará automáticamente el inventario vendido.`;
+      if (!confirm(msg)) return;
+
+      restoreStockForOrder(ord);
+      state.orders = state.orders.filter(o => Number(o.id) !== targetId);
+
+      if (state.lastTicket && Number(state.lastTicket.id) === targetId) {
+        state.lastTicket = state.orders[0] || null;
+      }
+      if (state.lastKitchenTicket && Number(state.lastKitchenTicket.id) === targetId) {
+        state.lastKitchenTicket = state.orders[0] || null;
+      }
+      if (Number(state.inspectedOrderId) === targetId) {
+        state.inspectedOrderId = state.orders[0] ? state.orders[0].id : null;
+      }
+
+      addLiveLog(`Pedido eliminado (Admin): ${ord.orderName} (#${ord.id}) • ${fmt(ord.totalSale)}`);
+      saveState(true);
+      render();
+      showToast(`✓ Pedido #${ord.id} eliminado y stock restaurado`);
+    }
+
+    function deleteHistoricalOrderAdmin(dateLabelOrSessionId, orderId) {
+      if (state.role !== "admin") {
+        openAuth(null);
+        return;
+      }
+      const targetId = Number(orderId);
+      let targetOrd = null;
+      (state.daySessions || []).forEach(sess => {
+        if (sess.id === dateLabelOrSessionId || sess.dateLabel === dateLabelOrSessionId) {
+          const found = (sess.orders || []).find(o => Number(o.id) === targetId);
+          if (found) targetOrd = found;
+        }
+      });
+      if (!targetOrd) {
+        showToast("No se encontró el pedido en ese día cerrado.");
+        return;
+      }
+      const msg = `¿ELIMINAR el pedido "${targetOrd.orderName}" (#${targetOrd.id}) por ${fmt(targetOrd.totalSale)} del día cerrado?
+
+• Solo el Administrador puede hacer esto.
+• Se descontará del total del día cerrado, semana y mes.
+• Se regresará automáticamente el inventario vendido.`;
+      if (!confirm(msg)) return;
+
+      restoreStockForOrder(targetOrd);
+
+      let affectedDate = "";
+      (state.daySessions || []).forEach(sess => {
+        if (sess.id === dateLabelOrSessionId || sess.dateLabel === dateLabelOrSessionId) {
+          affectedDate = sess.dateLabel || affectedDate;
+          sess.orders = (sess.orders || []).filter(o => Number(o.id) !== targetId);
+          const valid = sess.orders.filter(o => o.status !== "Cancelado");
+          sess.ordersCount = sess.orders.length;
+          sess.totalSales = valid.reduce((s, o) => s + Number(o.totalSale || 0), 0);
+        }
+      });
+
+      if (affectedDate && Array.isArray(state.dayCuts)) {
+        const cut = state.dayCuts.find(c => c.dateLabel === affectedDate);
+        if (cut) {
+          const remainingOrders = [];
+          (state.daySessions || []).forEach(sess => {
+            if (sess.dateLabel === affectedDate) {
+              (sess.orders || []).forEach(o => remainingOrders.push(o));
+            }
+          });
+          const validRem = remainingOrders.filter(o => o.status !== "Cancelado");
+          cut.ordersCount = validRem.length;
+          cut.totalSales = validRem.reduce((s, o) => s + Number(o.totalSale || 0), 0);
+          cut.totalCost = validRem.reduce((s, o) => s + Number(o.totalCost || 0), 0);
+          cut.profit = cut.totalSales - cut.totalCost;
+        }
+      }
+
+      if (state.lastTicket && Number(state.lastTicket.id) === targetId) state.lastTicket = null;
+      if (state.lastKitchenTicket && Number(state.lastKitchenTicket.id) === targetId) state.lastKitchenTicket = null;
+
+      addLiveLog(`Pedido día anterior eliminado (Admin): ${targetOrd.orderName} (#${targetOrd.id}) • ${fmt(targetOrd.totalSale)}`);
+      saveState(true);
+      render();
+      showToast(`✓ Pedido histórico #${targetOrd.id} eliminado`);
     }
 
     function markOrderDelivered(orderId) {
@@ -3039,7 +3222,7 @@ create policy "Acceso publico POS"
               <span class="bg-amber-400 text-[#081736] font-black px-3 py-1 rounded-xl text-base">THE TWINS</span>
               <div>
                 <div class="font-extrabold text-sm sm:text-base">${esc(state.homeTitle)}</div>
-                <div class="text-[10px] text-amber-300 font-bold">${esc(state.homeSubtitle)} • <span class="text-white">${esc(cloudStatus)}</span></div>
+                <div class="text-[10px] text-amber-300 font-bold">${esc(state.homeSubtitle)} • <span class="bg-amber-400/20 text-amber-200 px-1.5 py-0.5 rounded">v48 AdminDelete</span> • <span class="text-white">${esc(cloudStatus)}</span></div>
               </div>
             </div>
             <div class="flex flex-wrap items-center gap-2 text-xs">
@@ -3266,6 +3449,9 @@ create policy "Acceso publico POS"
                       <button onclick="printKitchen58System(state.lastTicket)" class="bg-slate-800 text-white py-2 rounded-lg">Comanda 58mm</button>
                       <button onclick="markOrderDelivered(state.lastTicket.id)" class="bg-teal-600 text-white py-2 rounded-lg">✓ Entregado</button>
                     </div>
+                    ${isAdmin ? `
+                      <button type="button" onclick="deleteOrderAdmin(state.lastTicket.id)" class="w-full bg-rose-100 hover:bg-rose-200 text-rose-800 border border-rose-300 font-black py-2 rounded-lg text-xs">🗑️ Borrar Pedido (Solo Admin)</button>
+                    ` : ""}
                   </div>
                 ` : ""}
               </div>
@@ -3494,6 +3680,7 @@ create policy "Acceso publico POS"
                                 <button type="button" onclick="reprintOrderSmart(${o.id})" class="bg-amber-400 hover:bg-amber-300 text-[#081736] px-3 py-1.5 rounded-lg font-black text-[11px]">🖨️ Reimprimir Comanda</button>
                                 <button type="button" onclick="printCustomer58System(state.orders.find(function(x){return Number(x.id)===${o.id};}))" class="bg-[#081736] text-amber-400 px-3 py-1.5 rounded-lg font-bold text-[11px]">🧾 Reimprimir Ticket</button>
                                 ${!done ? `<button type="button" onclick="markOrderDelivered(${o.id})" class="bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 rounded-lg font-bold text-[11px]">✓ Entregado</button>` : ""}
+                                ${isAdmin ? `<button type="button" onclick="deleteOrderAdmin(${o.id})" class="bg-rose-100 hover:bg-rose-200 text-rose-800 px-3 py-1.5 rounded-lg font-black text-[11px]">🗑️ Borrar</button>` : ""}
                               </div>
                             </div>
                             <div class="mt-2 pt-2 border-t border-slate-100 text-slate-700 font-semibold space-y-0.5">
@@ -3528,6 +3715,7 @@ create policy "Acceso publico POS"
                         <button onclick="openKitchenForOrderId(${o.id})" class="bg-[#081736] text-amber-400 px-2.5 py-1 rounded font-bold">Comanda</button>
                         <button onclick="reprintOrderSmart(${o.id})" class="bg-amber-400 text-[#081736] px-2.5 py-1 rounded font-black">Reimprimir</button>
                         <button onclick="printCustomer58System(state.orders.find(function(x){return x.id===${o.id};}))" class="bg-slate-800 text-white px-2.5 py-1 rounded font-bold">Ticket</button>
+                        ${isAdmin ? `<button type="button" onclick="deleteOrderAdmin(${o.id})" class="bg-rose-100 hover:bg-rose-200 text-rose-800 px-2.5 py-1 rounded font-black">🗑️ Borrar</button>` : ""}
                       </div>
                     </div>
                   `).join("")}
